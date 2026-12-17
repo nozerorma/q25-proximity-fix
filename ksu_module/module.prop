@@ -1,0 +1,6 @@
+id=q25_prox_fix
+name=Q25 Proximity Sensor Fix (HX32062SE)
+version=v1.0.0
+versionCode=100
+author=nozerorma
+description=Adaptive raw-ADC proximity proxy HAL and anti-stuck release for Zinwa Q25 (MT6789 / HX32062SE).

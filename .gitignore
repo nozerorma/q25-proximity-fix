@@ -1,0 +1,4 @@
+build/
+dist/
+*.real.so
+ksu_module/system/vendor/lib64/hw/sensors.mt6789.so
