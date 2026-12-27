@@ -144,7 +144,7 @@ _Static_assert(sizeof(hf_manager_event_t) == 76, "hf_manager_event_t size mismat
 /* ---- Configuration ---- */
 
 static const prox_config_t g_cfg = {
-    .near_delta = 500,
+    .near_delta = 1250,
     .far_delta = 240,
     .near_debounce = 2,
     .far_debounce = 2,

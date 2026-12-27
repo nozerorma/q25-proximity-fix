@@ -4,6 +4,7 @@
 #include "old_logic.h"
 
 static const prox_config_t BAL = {500, 240, 2, 2, 320, 45, 80, 5, 40, 16};
+static const prox_config_t DEF = {1250, 240, 2, 2, 320, 45, 80, 5, 40, 16}; /* module default */
 static const prox_config_t USER = {1175, 1020, 2, 2, 1000, 60, 80, 5, 40, 16};
 static int failures;
 
@@ -59,15 +60,15 @@ static void load(trace_t* t, const char* path, int use_accel) {
 
 int main(int argc, char** argv) {
     const char* rec = argc > 1 ? argv[1] : "tests/pickup_stuck.txt";
-    { T(t); load(&t, rec, 0); check("RECORDED pick up and put down, no accel", &t, &BAL, 0, 0); }
-    { T(t); load(&t, rec, 1); check("RECORDED pick up and put down", &t, &BAL, 0, 0); }
+    { T(t); load(&t, rec, 0); check("RECORDED pick up and put down, no accel", &t, &DEF, 0, 0); }
+    { T(t); load(&t, rec, 1); check("RECORDED pick up and put down", &t, &DEF, 0, 0); }
     { T(t); t.n = 0; add(&t, 60, 2500, 3); add(&t, 100, 3300, 3);
       for (int i = 100; i < t.n; i++) t.flat[i] = 1;
       check("table level 800 above hand level, face up", &t, &BAL, 1, 0); }
     { T(t); t.n = 0; add(&t, 60, 4500, 3); add(&t, 40, 2500, 30); add(&t, 60, 4500, 60);
       check("sensor starts covered, away 2 s, ear", &t, &BAL, 1, 1); }
-    const struct { const char* n; const prox_config_t* c; } cfgs[] = {{"balanced", &BAL}, {"user", &USER}};
-    for (int k = 0; k < 2; k++) {
+    const struct { const char* n; const prox_config_t* c; } cfgs[] = {{"module default", &DEF}, {"balanced", &BAL}, {"user", &USER}};
+    for (int k = 0; k < 3; k++) {
         const prox_config_t* c = cfgs[k].c;
         int d = c->near_delta;
         printf("-- %s\n", cfgs[k].n);

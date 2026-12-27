@@ -40,7 +40,7 @@ Disassembly of the MediaTek RV55 SCP firmware (`hx32062se` overlay in `scp.img`)
 Install Q25 Toolbox (with Proximity Fix integration), open **Advanced settings**, switch the proximity fix on, reboot, and tune thresholds live while watching raw ADC values.
 
 ### Option 2: KernelSU / Magisk Module
-1. Download `q25-proximity-fix-v1.1.1.zip` from [Releases](../../releases).
+1. Download `q25-proximity-fix-v1.1.2.zip` from [Releases](../../releases).
 2. Flash it in KernelSU / Magisk Manager and reboot.
    - At install time, `customize.sh` automatically copies the device's own stock `/vendor/lib64/hw/sensors.mt6789.so` to `sensors.mt6789.real.so` inside the module (proprietary vendor binaries are never redistributed).
 
@@ -48,7 +48,7 @@ Install Q25 Toolbox (with Proximity Fix integration), open **Advanced settings**
 
 | Key | Default | Description |
 |---|---:|---|
-| `near_delta` | `500` | Counts above baseline required to report `NEAR` |
+| `near_delta` | `1250` | Counts above baseline required to report `NEAR` |
 | `far_delta` | `240` | Counts above baseline for normal `FAR` release |
 | `near_debounce` | `2` | Consecutive `NEAR` samples (~50 ms each); values below 4 count as 4 |
 | `far_debounce` | `2` | Consecutive `FAR` samples |
@@ -61,8 +61,8 @@ Install Q25 Toolbox (with Proximity Fix integration), open **Advanced settings**
 
 Presets available in Q25 Toolbox:
 - **Sensitive:** `near_delta=380`, `far_delta=180`, `release_drop_min=240`, `release_drop_pct=40`
-- **Balanced (Default):** `near_delta=500`, `far_delta=240`, `release_drop_min=320`, `release_drop_pct=45`
-- **Conservative:** `near_delta=700`, `far_delta=320`, `release_drop_min=420`, `release_drop_pct=50`
+- **Balanced (Default):** `near_delta=1250`, `far_delta=240`, `release_drop_min=320`, `release_drop_pct=45`
+- **Conservative:** `near_delta=1500`, `far_delta=320`, `release_drop_min=420`, `release_drop_pct=50`
 
 ## Building from Source
 
