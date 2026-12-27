@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# TRACE=1 builds the recording variant (every reading to logcat); it never touches ksu_module/.
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 KSU_DIR="$ROOT/ksu_module"
@@ -7,6 +8,20 @@ DIST_DIR="$ROOT/dist"
 OUT_SO="$KSU_DIR/system/vendor/lib64/hw/sensors.mt6789.so"
 VERSION="$(grep '^version=' "$KSU_DIR/module.prop" | cut -d= -f2)"
 ZIP_PATH="$DIST_DIR/q25-proximity-fix-${VERSION}.zip"
+EXTRA=()
+if [ "${TRACE:-0}" = 1 ]; then
+    STAGE="$(mktemp -d)"
+    trap 'rm -rf "$STAGE"' EXIT
+    cp -r "$KSU_DIR/." "$STAGE/"
+    sed -i 's/^name=.*/& (recording)/' "$STAGE/module.prop"
+    KSU_DIR="$STAGE"
+    OUT_SO="$KSU_DIR/system/vendor/lib64/hw/sensors.mt6789.so"
+    ZIP_PATH="${ZIP_PATH%.zip}-trace.zip"
+    EXTRA=(-DPROX_TRACE)
+fi
+
+"${CC:-cc}" -std=c11 -O1 -Wall -Wextra "$ROOT/tests/test_prox_logic.c" -o "${TMPDIR:-/tmp}/q25_prox_test"
+"${TMPDIR:-/tmp}/q25_prox_test" "$ROOT/tests/pickup_stuck.txt"
 
 find_clang() {
     local candidates=()
@@ -48,7 +63,7 @@ OBJDUMP="$(dirname "$CLANG")/llvm-objdump"
 echo "Using clang: $CLANG"
 mkdir -p "$(dirname "$OUT_SO")" "$DIST_DIR"
 
-"$CLANG" -shared -fPIC -O2 -Wall -Wextra \
+"$CLANG" -shared -fPIC -O2 -Wall -Wextra "${EXTRA[@]}" \
     -Wl,-soname,sensors.mt6789.so \
     -o "$OUT_SO" \
     "$ROOT/src/sensors_proxy.c" \

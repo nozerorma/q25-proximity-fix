@@ -15,6 +15,8 @@
 #include <unistd.h>
 #include <android/log.h>
 
+#include "prox_logic.h"
+
 #define LOG_TAG "Q25ProxFix"
 #define ALOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define ALOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
@@ -140,19 +142,6 @@ _Static_assert(sizeof(hf_manager_cmd_t) == 52, "hf_manager_cmd_t size mismatch")
 _Static_assert(sizeof(hf_manager_event_t) == 76, "hf_manager_event_t size mismatch");
 
 /* ---- Configuration ---- */
-
-typedef struct {
-    int near_delta;
-    int far_delta;
-    int near_debounce;
-    int far_debounce;
-    int release_drop_min;
-    int release_drop_pct;
-    int plateau_tol;
-    int plateau_samples;
-    int far_up_tol;
-    int far_up_samples;
-} prox_config_t;
 
 static const prox_config_t g_cfg = {
     .near_delta = 500,
@@ -294,6 +283,10 @@ static pthread_mutex_t g_prox_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t g_prox_thread;
 static int g_prox_started = 0;
 static atomic_int g_prox_running = 0;
+/* Kept between activations, used only by the monitor thread (never two at once: stop joins it). */
+#define PROX_RESUME_NS 10000000000LL
+static prox_state_t g_prox_state;
+static int64_t g_prox_stopped_ns = 0;
 
 /* Wakelock helper via libpower.so */
 typedef int (*acquire_wl_fn)(int lock, const char* id);
@@ -399,10 +392,10 @@ static int hf_set_raw(int fd, int enable) {
     return hf_write_cmd(fd, &cmd);
 }
 
-static int hf_set_enable(int fd, int enable, int64_t delay_ns) {
+static int hf_set_enable(int fd, int type, int enable, int64_t delay_ns) {
     hf_manager_cmd_t cmd;
     memset(&cmd, 0, sizeof(cmd));
-    cmd.sensor_type = PROX_HANDLE;
+    cmd.sensor_type = (uint8_t)type;
     cmd.action = enable ? 1 : 0;
     if (enable) {
         cmd.length = 16;
@@ -411,6 +404,22 @@ static int hf_set_enable(int fd, int enable, int64_t delay_ns) {
         memcpy(&cmd.data[8], &latency, sizeof(latency));
     }
     return hf_write_cmd(fd, &cmd);
+}
+
+#define ACCEL_HANDLE 1
+#define FACE_UP_MMS2 7500          /* gravity on the screen axis: within about 40 degrees of flat */
+#define FACE_UP_NS 1000000000LL    /* held this long */
+#define ACCEL_STALE_NS 500000000LL /* no accelerometer: go on without the face-up rule */
+
+#ifdef PROX_TRACE
+/* Recording build: every reading goes to logcat with accelerometer and light. Light is only recorded. */
+#define TRACE_LIGHT 5
+#endif
+
+static void log_change(prox_change_t ch, const prox_state_t* s, int raw) {
+    static const char* const why[] = {"", "init", "resumed", "trigger", "normal", "drop", "face up"};
+    ALOGI("state=%s (%s) raw=%d level=%d baseline=%d peak=%d", s->is_near ? "NEAR" : "FAR",
+          why[ch], raw, s->level, s->baseline, s->peak);
 }
 
 static void* prox_monitor_loop(void* arg) {
@@ -438,7 +447,7 @@ static void* prox_monitor_loop(void* arg) {
     }
 
     int rc_raw = hf_set_raw(fd, 1);
-    int rc_en = hf_set_enable(fd, 1, 50000000LL /* 20 Hz */);
+    int rc_en = hf_set_enable(fd, PROX_HANDLE, 1, 50000000LL /* 20 Hz */);
     if (rc_raw < 0 || rc_en < 0) {
         ALOGE("hf_manager enable failed: raw=%d en=%d", rc_raw, rc_en);
         close(fd);
@@ -449,17 +458,18 @@ static void* prox_monitor_loop(void* arg) {
     ALOGI("Monitor started (near_delta=%d far_delta=%d drop_min=%d drop_pct=%d)",
           cfg.near_delta, cfg.far_delta, cfg.release_drop_min, cfg.release_drop_pct);
 
-    int initialized = 0;
-    int is_near = 0;
-    int baseline = 0;
-    int peak = 0;
+    prox_state_t* s = &g_prox_state;
+    prox_start(s, g_prox_stopped_ns > 0 && clock_boottime_ns() - g_prox_stopped_ns < PROX_RESUME_NS);
     int last_raw = 0;
-    int near_cnt = 0;
-    int far_cnt = 0;
-    int plateau_anchor = 0;
-    int plateau_cnt = 0;
-    int far_up_anchor = 0;
-    int far_up_cnt = 0;
+    int accel[3] = {0, 0, 0};
+    int64_t accel_ns = 0, face_up_since = 0;
+    int rc_acc = hf_set_enable(fd, ACCEL_HANDLE, 1, 50000000LL);
+    if (rc_acc < 0) ALOGW("No accelerometer (%d): face-up rule off", rc_acc);
+#ifdef PROX_TRACE
+    int light = -1;
+    int rc_als = hf_set_enable(fd, TRACE_LIGHT, 1, 50000000LL);
+    ALOGI("Trace on (accel=%d light=%d)", rc_acc, rc_als);
+#endif
 
     hf_manager_event_t evs[16];
     struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
@@ -475,8 +485,8 @@ static void* prox_monitor_loop(void* arg) {
             break;
         }
         if (prc == 0 || !(pfd.revents & POLLIN)) {
-            if (initialized && (now_ns - last_status_write_ns >= 500000000LL)) {
-                write_live_status(1, is_near, last_raw, baseline, peak, &cfg, now_ns);
+            if (last_raw && (now_ns - last_status_write_ns >= 500000000LL)) {
+                write_live_status(1, s->is_near, last_raw, s->baseline, s->peak, &cfg, now_ns);
                 last_status_write_ns = now_ns;
             }
             continue;
@@ -490,120 +500,51 @@ static void* prox_monitor_loop(void* arg) {
         }
         int nev = (int)(nbytes / (ssize_t)sizeof(hf_manager_event_t));
         for (int i = 0; i < nev; i++) {
+            if (evs[i].action == 0 && evs[i].sensor_type == ACCEL_HANDLE) {
+                memcpy(accel, evs[i].word, sizeof(accel)); /* mm/s2, z out of the screen */
+                accel_ns = now_ns;
+                if (accel[2] < FACE_UP_MMS2) face_up_since = 0;
+                else if (!face_up_since) face_up_since = now_ns;
+            }
+#ifdef PROX_TRACE
+            if (evs[i].action == 0 && evs[i].sensor_type == TRACE_LIGHT) light = evs[i].word[0];
+#endif
             if (evs[i].sensor_type != PROX_HANDLE || evs[i].action != 6) continue;
             int raw = evs[i].word[0];
             if (raw <= 0 || raw > 65535) continue;
             last_raw = raw;
             now_ns = clock_boottime_ns();
 
-            int state_changed = 0;
-            if (!initialized) {
-                initialized = 1;
-                is_near = 0;
-                baseline = raw;
-                far_up_anchor = raw;
-                far_up_cnt = 0;
-                emit_prox_event(0);
-                ALOGI("state=FAR (init) raw=%d baseline=%d peak=0", raw, baseline);
-                state_changed = 1;
-            } else if (!is_near) {
-                if (raw < baseline) {
-                    baseline = raw;
-                    far_up_anchor = raw;
-                    far_up_cnt = 0;
-                } else if (abs(raw - far_up_anchor) <= cfg.far_up_tol &&
-                           raw < baseline + cfg.near_delta) {
-                    far_up_cnt++;
-                    if (far_up_cnt >= cfg.far_up_samples) {
-                        baseline = raw;
-                        far_up_cnt = 0;
-                    }
-                } else {
-                    far_up_anchor = raw;
-                    far_up_cnt = 1;
-                }
-
-                if (raw >= baseline + cfg.near_delta) {
-                    near_cnt++;
-                    if (near_cnt >= cfg.near_debounce) {
-                        is_near = 1;
-                        peak = raw;
-                        near_cnt = 0;
-                        far_cnt = 0;
-                        plateau_anchor = raw;
-                        plateau_cnt = 0;
-                        emit_prox_event(1);
-                        ALOGI("state=NEAR (trigger) raw=%d baseline=%d peak=%d",
-                              raw, baseline, peak);
-                        state_changed = 1;
-                    }
-                } else {
-                    near_cnt = 0;
-                }
-            } else {
-                if (raw > peak) peak = raw;
-
-                if (raw <= baseline + cfg.far_delta) {
-                    far_cnt++;
-                    if (far_cnt >= cfg.far_debounce) {
-                        is_near = 0;
-                        far_cnt = 0;
-                        near_cnt = 0;
-                        plateau_cnt = 0;
-                        if (raw < baseline) baseline = raw;
-                        far_up_anchor = raw;
-                        far_up_cnt = 0;
-                        emit_prox_event(0);
-                        ALOGI("state=FAR (normal) raw=%d baseline=%d peak=%d",
-                              raw, baseline, peak);
-                        state_changed = 1;
-                    }
-                } else {
-                    far_cnt = 0;
-                }
-
-                if (!state_changed) {
-                    int drop_req = (peak - baseline) * cfg.release_drop_pct / 100;
-                    if (drop_req < cfg.release_drop_min) drop_req = cfg.release_drop_min;
-
-                    if (raw <= peak - drop_req) {
-                        if (abs(raw - plateau_anchor) <= cfg.plateau_tol) {
-                            plateau_cnt++;
-                        } else {
-                            plateau_anchor = raw;
-                            plateau_cnt = 1;
-                        }
-                        if (plateau_cnt >= cfg.plateau_samples) {
-                            int prev_base = baseline;
-                            is_near = 0;
-                            baseline = raw;
-                            far_cnt = 0;
-                            near_cnt = 0;
-                            plateau_cnt = 0;
-                            far_up_anchor = raw;
-                            far_up_cnt = 0;
-                            emit_prox_event(0);
-                            ALOGI("state=FAR (anti-stuck) raw=%d baseline=%d (was %d) peak=%d",
-                                  raw, baseline, prev_base, peak);
-                            state_changed = 1;
-                        }
-                    } else {
-                        plateau_anchor = raw;
-                        plateau_cnt = 0;
-                    }
-                }
+            int face_up = face_up_since && now_ns - face_up_since >= FACE_UP_NS && now_ns - accel_ns < ACCEL_STALE_NS;
+            prox_change_t ch = prox_step(s, &cfg, raw, face_up);
+            if (ch != PROX_NONE) {
+                emit_prox_event(s->is_near);
+                log_change(ch, s, raw);
             }
-
-            if (state_changed || (now_ns - last_status_write_ns >= 150000000LL)) {
-                write_live_status(1, is_near, raw, baseline, peak, &cfg, now_ns);
+#ifdef PROX_TRACE
+            ALOGI("T %d %d %d %d | %d %d | %d %d %d | %d", raw, s->level, s->baseline, s->is_near,
+                  evs[i].word[1], evs[i].word[2], accel[0], accel[1], accel[2], light);
+#endif
+            if (ch != PROX_NONE || (now_ns - last_status_write_ns >= 150000000LL)) {
+                write_live_status(1, s->is_near, raw, s->baseline, s->peak, &cfg, now_ns);
                 last_status_write_ns = now_ns;
             }
         }
     }
 
+    g_prox_stopped_ns = clock_boottime_ns();
+    if (atomic_load(&g_prox_running)) {
+        /* Left by a read error, not switched off: do not leave the screen black on the last NEAR. */
+        if (s->is_near) emit_prox_event(0);
+        memset(s, 0, sizeof(*s));
+    }
     write_live_status(0, 0, 0, 0, 0, &cfg, clock_boottime_ns());
     hf_set_raw(fd, 0);
-    hf_set_enable(fd, 0, 0);
+    hf_set_enable(fd, PROX_HANDLE, 0, 0);
+    hf_set_enable(fd, ACCEL_HANDLE, 0, 0);
+#ifdef PROX_TRACE
+    hf_set_enable(fd, TRACE_LIGHT, 0, 0);
+#endif
     close(fd);
     prox_release_wakelock();
     ALOGI("Monitor stopped");
@@ -818,7 +759,7 @@ struct sensors_module_t HMI = {
         .module_api_version = 1,
         .hal_api_version = 0,
         .id = "sensors",
-        .name = "Q25 Proximity Fix Sensor Proxy v1.1",
+        .name = "Q25 Proximity Fix Sensor Proxy v1.3",
         .author = "nozerorma",
         .methods = &g_proxy_methods,
     },
